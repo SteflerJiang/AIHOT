@@ -5,7 +5,7 @@
 import { memo } from "react";
 import { shortAddresses } from "@aihot/contracts/addresses";
 import { IntentLink } from "../../components/ui/IntentLink";
-import type { GroupInfo, FeedItemSummary, TimelineFilters } from "@aihot/contracts/site";
+import type { GroupInfo, GroupReport, FeedItemSummary, TimelineFilters } from "@aihot/contracts/site";
 import { categoryLabel, displayTagIn } from "@aihot/contracts/taxonomy";
 import { ITEM_COPY } from "@aihot/site";
 import { ENGLISH } from "@aihot/contracts/english";
@@ -13,7 +13,7 @@ import { SameEventBadge, SelectedBadge } from "../../components/ui/Badge";
 import { ScoreLabel } from "../../components/ui/Score";
 import { beijingTime } from "@aihot/contracts/time";
 import { MediaThumbs, SourceLine, StarButton, readTone } from "./parts";
-import { GroupButton, GroupSources } from "./ReadingGroup";
+import { GroupButton, GroupSources, showsSources } from "./ReadingGroup";
 import { QuotedLine } from "../item/QuotedPost";
 import { rememberPreview } from "../item/preview";
 import { Link } from "../../lib/link";
@@ -22,6 +22,8 @@ import { useLocale, useT } from "../../lib/i18n";
 export interface FeedItemProps {
   item: FeedItemSummary;
   group?: GroupInfo | null;
+  /** The event's other developments of the day, folded under this card (the home timeline). */
+  developments?: GroupReport[];
   filters?: TimelineFilters;
   read?: boolean;
   onOpen?: (id: string) => void;
@@ -35,7 +37,7 @@ export interface FeedItemProps {
   at?: string;
 }
 
-export const FeedItem = memo(function FeedItem({ item, group, filters, read = false, onOpen, showTags = false, tagTopics, currentTopicSlug, at }: FeedItemProps) {
+export const FeedItem = memo(function FeedItem({ item, group, developments, filters, read = false, onOpen, showTags = false, tagTopics, currentTopicSlug, at }: FeedItemProps) {
   const t = useT();
   const locale = useLocale();
   const isX = item.channel === "x" && !!item.x;
@@ -43,7 +45,7 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
     rememberPreview(item);
     onOpen?.(item.id);
   };
-  const showSources = !!group && (group.additionalSourceCount > 0 || group.reportCount > 1);
+  const folds = showsSources(group) || !!developments?.length;
   const tags = showTags
     ? item.tags
         .flatMap((tag) => {
@@ -65,6 +67,7 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
             · {beijingTime(at)}
           </time>
         )}
+        {/* Every pick wears its badge, also in lists made only of picks (精选, a topic): the card looks the same wherever it appears. */}
         {item.selected && (
           <span className="hidden lg:inline-flex">
             {item.sameEvent ? <SameEventBadge /> : <SelectedBadge />}
@@ -78,7 +81,7 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
             <ScoreLabel score={item.score} compact />
           </span>
           <span className="-my-[11px] -mr-3 inline-flex lg:-my-1 lg:mr-0">
-            <StarButton item={item} className="size-11 lg:size-[26px]" />
+            <StarButton item={item} className="size-11 lg:size-[26px] lg:touch:before:absolute lg:touch:before:-inset-[9px] lg:touch:before:content-['']" />
           </span>
         </span>
       </header>
@@ -126,9 +129,9 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
           </Link>
         </p>
       )}
-      {group && showSources && (
+      {folds && (
         <div className="mt-2 hidden lg:block">
-          <GroupSources group={group} filters={filters} parentId={item.id} />
+          <GroupSources group={group} developments={developments} filters={filters} parentId={item.id} />
         </div>
       )}
 
@@ -138,8 +141,8 @@ export const FeedItem = memo(function FeedItem({ item, group, filters, read = fa
         </div>
       )}
 
-      {/* Phones: duplicate reports open in a sheet. */}
-      {group && showSources && <GroupButton group={group} filters={filters} parentId={item.id} />}
+      {/* Phones: the developments and the duplicate reports open in a sheet. */}
+      {folds && <GroupButton group={group} developments={developments} filters={filters} parentId={item.id} />}
     </article>
   );
 });

@@ -8,12 +8,14 @@ import type { PgBoss } from "pg-boss";
 import { sql, type Db } from "../db.ts";
 import { extractArticleBody, pageFetchable } from "../content/extract.ts";
 import { analyzeArticle } from "../editorial/analyze.ts";
+import { ANALYSIS_PURPOSES } from "../editorial/models.ts";
 import { isHistorical } from "../content/materials.ts";
 import { publishArticle } from "../publication/publish.ts";
 import { BudgetExceededError, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { editorialPolicy } from "../modules.ts";
-import { readsWhole } from "../sources/uses.ts";
-import { articlePriority, enqueue, QUEUES, shutdownSignal, work } from "./queue.ts";
+import { readsWhole, sourceFetchesBody } from "../sources/uses.ts";
+import { shutdownSignal } from "../lib/shutdown.ts";
+import { articlePriority, enqueue, QUEUES, work } from "./queue.ts";
 
 /** Minutes to wait after the n-th failed attempt; one more failure after the last ends in "failed". */
 const RETRY_MINUTES = [5, 10, 20, 40, 60, 120, 240, 360];
@@ -40,17 +42,19 @@ interface Route {
  * history adds no heat). A post of a source a module reads (sources.uses) is fetched like a report
  * while it is news: the module reads all of it.
  */
-async function route(articleId: string, db: Db): Promise<Route | null> {
-  const [row] = await db<{ body_status: string; participation_mode: string; kind: string; config: Record<string, unknown>; uses: string[]; url: string; bare: boolean; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
-    SELECT a.body_status, s.participation_mode, s.kind, s.config, s.uses, a.url, (coalesce(a.body_text, '') = '' AND a.x_post IS NULL) AS bare,
+type RouteRow = { body_status: string; participation_mode: string; kind: string; config: Record<string, unknown>; uses: string[]; url: string; bare: boolean; backfill: boolean; published_at: Date | null; discovered_at: Date };
+
+const routeRows = sql`
+    SELECT a.id, a.body_status, s.participation_mode, s.kind, s.config, s.uses, a.url, (coalesce(a.body_text, '') = '' AND a.x_post IS NULL) AS bare,
            a.backfill, a.published_at, a.discovered_at
-    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
-  if (!row) return null;
+    FROM articles a JOIN sources s ON s.id = a.source_id`;
+
+function route(row: RouteRow): Route {
   const historical = isHistorical(row);
   const signal = row.participation_mode !== "editorial";
   const whole = readsWhole(row) && (!signal || !historical);
   const pending = row.body_status === "pending";
-  const wantsBody = row.config.fetchPublicContent === true || !!row.config.detail || row.kind === "web_list";
+  const wantsBody = sourceFetchesBody(row.kind, row.config);
   const needsPage = whole && pageFetchable(row.url, row.kind) && (wantsBody || row.bare);
   const needsXArticle = row.kind === "x_search" && (whole || (row.participation_mode === "hot_signal" && !historical));
   return { step: pending && (needsPage || needsXArticle) ? "extract" : "analyze", signal, historical };
@@ -63,22 +67,25 @@ async function route(articleId: string, db: Db): Promise<Route | null> {
  */
 export async function queueProcessing(articleId: string, opts: { step?: Step; attemptTag?: string; db?: Db } = {}): Promise<string | null> {
   const db = opts.db ?? sql;
-  const r = await route(articleId, db);
-  if (!r) return null;
-  const step = opts.step ?? r.step;
+  const [row] = await db<RouteRow[]>`${routeRows} WHERE a.id = ${articleId}`;
+  if (!row) return null;
+  const r = route(row);
   const [queued] = await db<{ processing_attempt_tag: string | null }[]>`
     UPDATE articles SET processing_queued_at = now(), processing_attempt_tag = coalesce(${opts.attemptTag ?? null}, processing_attempt_tag)
     WHERE id = ${articleId} RETURNING processing_attempt_tag`;
   if (!queued) return null;
   // Extraction and the sweep only carry articleId; retain the current evaluation's paid identity.
-  const attemptTag = queued.processing_attempt_tag ?? undefined;
-  if (step === "extract") return enqueue(QUEUES.extractBody, { articleId }, { singletonKey: articleId, priority: articlePriority({ historical: r.historical }) }, opts.db);
+  return enqueueRouted(articleId, r, opts.step ?? r.step, queued.processing_attempt_tag ?? undefined, opts.db);
+}
+
+function enqueueRouted(articleId: string, r: Route, step: Step, attemptTag: string | undefined, db?: Db) {
+  if (step === "extract") return enqueue(QUEUES.extractBody, { articleId }, { singletonKey: articleId, priority: articlePriority({ historical: r.historical }) }, db);
   if (r.signal && !attemptTag) {
-    return enqueue(QUEUES.group, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority(r) }, opts.db);
+    return enqueue(QUEUES.groupSignal, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority(r) }, db);
   }
   const tagged = !!attemptTag;
   return enqueue(QUEUES.analyze, tagged ? { articleId, attemptTag } : { articleId },
-    { singletonKey: tagged ? `manual:analyze:${articleId}:${attemptTag}` : articleId, priority: articlePriority({ historical: r.historical }) }, opts.db);
+    { singletonKey: tagged ? `manual:analyze:${articleId}:${attemptTag}` : articleId, priority: articlePriority({ historical: r.historical }) }, db);
 }
 
 /**
@@ -129,7 +136,7 @@ async function processRevision(articleId: string, row: NonNullable<Awaited<Retur
   if (row.participation_mode !== "editorial") {
     // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
     const { group } = await settleNonEditorial(articleId);
-    if (group) await enqueue(QUEUES.group, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority({ signal: true, historical: row.historical }) });
+    if (group) await enqueue(QUEUES.groupSignal, { articleId, signalOnly: true }, { singletonKey: articleId, priority: articlePriority({ signal: true, historical: row.historical }) });
     return { state: "skipped" };
   }
   try {
@@ -235,29 +242,31 @@ export async function registerExtractionJobs(boss: PgBoss) {
  * (pg-boss refuses the duplicate while it still exists). Returns the jobs actually created.
  */
 export async function sweepUnprocessed(): Promise<{ enqueued: number }> {
-  const rows = await sql<{ id: string }[]>`
-    SELECT id FROM articles
-    WHERE processing_state = 'new' AND created_at < now() - interval '3 minutes'
-      AND (processing_retry_at IS NULL OR processing_retry_at <= now())
-      AND (processing_queued_at IS NULL OR processing_queued_at < now() - ${QUEUED_STALE}::interval)
-    ORDER BY discovered_at DESC LIMIT 500`;
-  let enqueued = 0;
-  for (const r of rows) if (await queueProcessing(r.id)) enqueued += 1;
-  return { enqueued };
+  return sql.begin(async tx => {
+    const rows = await tx<(RouteRow & { id: string })[]>`${routeRows}
+      WHERE a.processing_state = 'new' AND a.created_at < now() - interval '3 minutes'
+        AND (a.processing_retry_at IS NULL OR a.processing_retry_at <= now())
+        AND (a.processing_queued_at IS NULL OR a.processing_queued_at < now() - ${QUEUED_STALE}::interval)
+      ORDER BY a.discovered_at DESC LIMIT 500 FOR UPDATE OF a SKIP LOCKED`;
+    if (!rows.length) return { enqueued: 0 };
+    const stamped = await tx<{ id: string; processing_attempt_tag: string | null }[]>`
+      UPDATE articles SET processing_queued_at = now() WHERE id = ANY(${rows.map(r => r.id)}::text[]) RETURNING id, processing_attempt_tag`;
+    const tags = new Map(stamped.map(r => [r.id, r.processing_attempt_tag]));
+    let enqueued = 0;
+    for (const row of rows) {
+      const r = route(row);
+      if (await enqueueRouted(row.id, r, r.step, tags.get(row.id) ?? undefined, tx)) enqueued++;
+    }
+    return { enqueued };
+  });
 }
-
-/**
- * The receipts of an article's analysis: an unknown outcome on any of them stops the article
- * ("failed"). Extraction never does: it retries, then judges the article on what it has.
- */
-const ARTICLE_STEPS = new Set(["prefilter_article", "score_article", "structure_article", "understand_article", "summarize_article", "mend_wording"]);
 
 /**
  * After a receipt is released (operations/recover.ts), the article that stopped on it goes straight
  * back to processing: one action, not two. Returns whether it was queued.
  */
 export async function resumeAfterRelease(receipt: { purpose: string; subject: string | null }, db: Db): Promise<boolean> {
-  const isAnalysisStep = ARTICLE_STEPS.has(receipt.purpose) || Boolean(editorialPolicy().analysisPurposes?.includes(receipt.purpose));
+  const isAnalysisStep = ANALYSIS_PURPOSES.has(receipt.purpose) || Boolean(editorialPolicy().analysisPurposes?.includes(receipt.purpose));
   const article = isAnalysisStep ? /^article:([^@:#]+)/.exec(receipt.subject ?? "")?.[1] : undefined;
   if (!article) return false;
   const [a] = await db`UPDATE articles SET processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL

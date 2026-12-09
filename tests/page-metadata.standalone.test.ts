@@ -21,7 +21,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import * as cheerio from "cheerio";
-import { reportDateLabel, type FeedItemSummary, type ReportCitation, type ReportDetail, type ReportKind, type SiteItemDetail, type StoryDetail, type TopicPage } from "@aihot/contracts/site";
+import { reportDateLabel, type ReportCitation, type ReportDetail, type ReportKind } from "@aihot/contracts/reports";
+import type { FeedItemSummary, SiteItemDetail, StoryDetail, TopicPage } from "@aihot/contracts/site";
 import { ENGLISH } from "@aihot/contracts/english";
 import { SEO_TITLES, SITE, withSubject } from "@aihot/site";
 import { articleLd, readFilters, reportLd } from "../apps/web/app/lib/seo.ts";
@@ -30,13 +31,15 @@ import { startWebServer, type WebServer } from "../apps/web/tests/web-server.ts"
 
 const at = "2026-10-04T08:00:00.000Z";
 const item: FeedItemSummary = { id: "metadata-fixture", title: "可核实的测试报道", summary: "报道摘要", reason: null, source: { name: "Fixture" }, publishedAt: at, timelineAt: at, category: "ai-models", tags: [], score: 80, selected: true, channel: "news", x: null };
-const detail: SiteItemDetail = { ...item, x: null, originalTitle: null, links: { original: "https://example.org/report" }, discoveredAt: at, story: null, readingMode: "full", author: null, body: { zh: "<p>可核实的测试正文。</p>", original: null, zhKind: "original", complete: true }, outline: [], relatedStories: [], topics: [], tagTopics: {}, daily: null, indexable: true, googleNoindex: false, markdownAvailable: true, group: null, hasTranslation: false, bodyLanguage: "zh", mentions: [] };
+const detail: SiteItemDetail = { ...item, publishedDay: null, x: null, originalTitle: null, links: { original: "https://example.org/report" }, discoveredAt: at, story: null, readingMode: "full", author: null, body: { zh: "<p>可核实的测试正文。</p>", original: null, zhKind: "original", complete: true }, outline: [], relatedStories: [], topics: [], tagTopics: {}, daily: null, indexable: true, googleNoindex: false, markdownAvailable: true, group: null, hasTranslation: false, bodyLanguage: "zh", mentions: [] };
 /** Article pages by id: the fixture, one kept from Google only, one kept from every engine. */
 const details: Record<string, SiteItemDetail> = {
   [item.id]: detail,
+  "metadata-english": { ...detail, id: "metadata-english", title: "Translated headline" },
   "metadata-short": { ...detail, id: "metadata-short", googleNoindex: true },
   "metadata-hidden": { ...detail, id: "metadata-hidden", selected: false, indexable: false },
   "metadata-undated": { ...detail, id: "metadata-undated", publishedAt: null, discoveredAt: "2026-10-04T07:30:00.000Z" },
+  "metadata-date-only": { ...detail, id: "metadata-date-only", publishedDay: "2026-10-04", publishedAt: "2026-10-03T23:00:00.000Z" },
   "metadata-xpost": {
     ...detail,
     id: "metadata-xpost",
@@ -70,7 +73,6 @@ const api = createServer((req, res) => {
   const path = url.pathname.replace(/^\/api\/site\/en\//, "/api/site/");
   res.setHeader("Content-Type", "application/json");
   const send = (value: unknown) => res.end(JSON.stringify(value));
-  if (path === "/api/site/meta") return send({ changelogVersion: "fixture" });
   if (path === "/api/health") return send({ ok: true });
   if (path === "/api/site/hot") return send({ computedAt: at, windowHours: 48, entries: [] });
   if (path === "/api/site/timeline") return send({ filters: readFilters(url.searchParams), cards: [{ key: item.id, anchorAt: at, item, group: null }], nextCursor: null, hot: null, dayCounts: { "2026-10-04": 1 } });
@@ -247,6 +249,19 @@ test("article metadata names its publisher, has a representative image and a dat
   assert.equal(articleLd({ locale: "zh", path: "/items/test", headline: "更正", modifiedAt: modified }).dateModified, modified);
 });
 
+test("an article uses the original calendar date in the byline, sidebar and structured metadata", async () => {
+  const path = "/items/metadata-date-only";
+  for (const prefix of ENGLISH ? ["", "/en"] : [""]) {
+    for (const suffix of ["", "/original"]) {
+      const $ = await page(prefix + path + suffix);
+      const dates = $("time").toArray().map((element) => [$(element).attr("datetime"), $(element).text().trim()]);
+      assert.deepEqual(dates, [["2026-10-04", "2026-10-04"], ["2026-10-04", "2026-10-04"]]);
+      const article = structured($).find((entry) => entry["@type"] === "NewsArticle")!;
+      assert.equal(article.datePublished, "2026-10-04");
+    }
+  }
+});
+
 test("an article whose own text is a summary's worth asks only Google not to index it", async () => {
   for (const path of ["/items/metadata-short", "/items/metadata-short/original"]) {
     const $ = await page(path);
@@ -260,6 +275,32 @@ test("an article whose own text is a summary's worth asks only Google not to ind
   const hidden = await page("/items/metadata-hidden");
   assert.equal(hidden("meta[name=robots]").attr("content"), "noindex, follow");
   assert.equal(hidden("meta[name=googlebot]").length, 0, "robots already covers Google");
+});
+
+test("HTML and navigation keep a temporary English-title noindex for at most a minute", { skip: ENGLISH === null }, async () => {
+  const cases = [
+    [`/en/items/${item.id}`, true, true],
+    [`/en/items/${item.id}/original`, true, true],
+    [`/en/story/${severalReports.publicId}`, true, true],
+    ...(["daily", "weekly", "monthly"] as const).map((kind) => [`/en/${kind}/${report(kind).key}`, true, true] as const),
+    [`/en/daily/${leadless().key}`, false, false], // The issue date stands on its own.
+    [`/en/story/${sameSourceStory.publicId}`, false, true],
+    ["/en/items/metadata-hidden", false, true],
+    ["/en/items/metadata-english", false, false],
+    [`/items/${item.id}`, false, false],
+  ] as const;
+  for (const [path, waiting, noindex] of cases) {
+    for (const suffix of ["", ".data"]) {
+      const response = await fetch(web.origin + path + suffix);
+      assert.equal(response.status, 200, path);
+      const seconds = Number(response.headers.get("Cache-Control")?.match(/s-maxage=(\d+)/)?.[1]);
+      assert.ok(seconds > 0 && (waiting ? seconds <= 60 : seconds > 60), `${path}${suffix}: ${seconds}`);
+      if (!suffix) {
+        const $ = cheerio.load(await response.text());
+        assert.equal($("meta[name=robots]").attr("content")?.includes("noindex"), noindex, path);
+      } else await response.arrayBuffer();
+    }
+  }
 });
 
 test("English pages share the English cards; Chinese pages keep theirs", { skip: ENGLISH === null }, async () => {

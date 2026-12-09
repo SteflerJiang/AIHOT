@@ -5,7 +5,9 @@
 // Identity: one four-way relation judgement over the candidate
 // facts with their representative reports fully described (relate.ts); a merge that is not obvious
 // from similarity is confirmed by a second vendor before it is written; a development attaches only
-// to the fact that started its story, so stories do not grow by chaining. Manual corrections
+// to the fact that started its story or the one most of its sources report (its launch, which a leak
+// or an early-dated listing may precede; a development that outgrows the launch leads the story
+// instead), never through any other fact, so stories do not grow by chaining. Manual corrections
 // (corrections.ts) are never overwritten; a revision keeps its membership unless an editor asks for a regroup or its
 // structure identifies it as composite. Composite material only mentions facts, never starts or
 // joins a fact/story and never supplies a root or bridge. When a
@@ -16,7 +18,8 @@
 // reports and by the posts already attached to a fact; one that found no story gets another look,
 // while it still counts for heat, whenever a fact close to it gains evidence (rematchSignals). History
 // (isHistorical) founds no event. A report about to open a card is compared with the cards readers
-// already see (cards.ts). Runs serially (queue concurrency 1).
+// already see (cards.ts). Editorial reports run serially (concurrency 1) while discussion posts run concurrently on events.group-signal.
+import { cached } from "../lib/cache.ts";
 import { modelFor, modelRoute } from "../editorial/models.ts";
 import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import { sql, type Db, type Tx } from "../db.ts";
@@ -26,20 +29,23 @@ import { chatJson } from "../providers/llm.ts";
 import { completeReceipt, failedReceiptId, failureKind } from "../providers/receipts.ts";
 import { embeddingsAvailable } from "../providers/embeddings.ts";
 import { isHistorical, newsCondition } from "../content/materials.ts";
-import { articlePriority, enqueue, QUEUES, shutdownSignal } from "../jobs/queue.ts";
+import { quotedTweetIdSql } from "../content/posts.ts";
+import { articlePriority, enqueue, QUEUES } from "../jobs/queue.ts";
+import { shutdownSignal } from "../lib/shutdown.ts";
 import { syncArticleEventCopyTx } from "./copy.ts";
 import { editorialPolicy } from "../modules.ts";
 import { publishArticle, publishArticleTx, republishTx } from "../publication/publish.ts";
 import { isIndependentSelectedSource } from "../publication/rules.ts";
 import { groupingEvidenceCondition, latestCompositeCondition } from "../publication/scope.ts";
 import { alreadyOnCard, echoesOnCard, factHasCard, foldsUnder, ownArticleOnCard, readerOf, retireCardTx, seenOnCard } from "./cards.ts";
-import { consolidate, liveStory, type Consolidation } from "./consolidate.ts";
+import { survivingStory } from "./identity.ts";
+import { consolidate, type Consolidation } from "./consolidate.ts";
 import { HEAT_WINDOW_HOURS } from "./hot.ts";
 import { mergeFactInto, mergeStoryInto } from "./merge.ts";
-import { bestPerFact, candidateViews, cosine32, RECALL_DAYS, recallFacts, recallFactsByPosts, recallSelectedBackground, relatedPosts, vectorsFor, type Recalled, type CardRow } from "./recall.ts";
+import { bestPerFact, candidateViews, similarSignalPosts, RECALL_DAYS, recallFacts, recallFactsByPosts, recallSelectedBackground, relatedPosts, type Recalled, type CardRow } from "./recall.ts";
 import {
   BATCH_SYSTEM, BATCH_PROMPT_VERSION, BatchSchema, PAIR_SYSTEM, PairSchema, RELATE_PROMPT_VERSION, SIGNAL_SYSTEM, SignalSchema, TIE_MIN_CONFIDENCE,
-  batchUser, completeDecisions, firmlyTied, pairUser, reportText, sameOccurrence, signalTarget, signalText, storyForDevelopment, verdictsByFact,
+  batchUser, completeDecisions, developmentAnchor, firmlyTied, pairUser, reportText, sameOccurrence, signalTarget, signalText, storyForDevelopment, verdictsByFact,
   type CandidateView, type ReadingContext, type Relation, type ReportView, type SelectionValue, type Verdict,
 } from "./relate.ts";
 
@@ -74,6 +80,7 @@ interface ArticleRow {
   signal_group_id: string | null;
   first_party: boolean;
   participation_mode: string;
+  processing_state: string;
   backfill: boolean;
 }
 
@@ -116,23 +123,22 @@ async function judgeSignal(articleId: string, query: ReportView, cands: Candidat
 
 // Writes
 
-async function createStory(db: Db, title: string, at: Date): Promise<number> {
-  const cleanTitle = editorialPolicy().sanitizeEventCopy
-    ? editorialPolicy().sanitizeEventCopy!({ title }).title
-    : title;
+async function createStory(db: Db, title: string, at: Date, reportContext: string): Promise<number> {
+  const cleanTitle = editorialPolicy().sanitizeEventCopy?.({ title, reportContext }).title ?? title;
   const [row] = await db<{ id: number }[]>`
     INSERT INTO stories (public_id, title, first_report_at, latest_at, origin)
     VALUES (${newUuid()}, ${cleanTitle}, ${at}, ${at}, 'model') RETURNING id`;
   return row!.id;
 }
 
-async function createFact(db: Db, storyId: number, title: string, frame: Record<string, any> | null, at: Date): Promise<number> {
+async function createFact(db: Db, storyId: number, title: string, frame: Record<string, any> | null, at: Date, reportContext: string): Promise<number> {
   let occurred = typeof frame?.occurredAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(frame.occurredAt) ? beijingMidnight(frame.occurredAt) : null;
   if (occurred && (!Number.isFinite(+occurred) || beijingDate(occurred) !== frame!.occurredAt)) occurred = null;
   const rawConditions = Array.isArray(frame?.conditions) ? frame.conditions.map((c: { text?: string }) => c.text).filter(Boolean).join("；") || null : null;
   const cleaned = editorialPolicy().sanitizeEventCopy
     ? editorialPolicy().sanitizeEventCopy!({
         title,
+        reportContext,
         conditions: rawConditions,
         subject: frame?.subject ?? null,
         action: frame?.action ?? null,
@@ -255,14 +261,39 @@ export interface GroupResult {
   rematchError?: string;
 }
 
+export interface RematchTask {
+  articleId: string;
+  text: string;
+  factId: number;
+  minScore: number;
+  tweetId?: string;
+}
+type Decision = GroupResult & { replaces?: { ids: string[]; title: string }; followUp?: RematchTask };
+
 export interface GroupOptions {
+  deferRematch?: boolean;
   /** Discussion evidence only (hot_signal sources): attach to a story, never create one. */
   signalOnly?: boolean;
   /** An editor asked for this decision again (requestRegroup): a discussion post's answered facts are offered again. */
   regroup?: boolean;
 }
 
+let editorialSerial: Promise<void> = Promise.resolve();
+
+function withEditorialSerial<T>(fn: () => Promise<T>): Promise<T> {
+  const run = editorialSerial.then(fn);
+  editorialSerial = run.then(() => {}, () => {});
+  return run;
+}
+
 export async function groupArticle(articleId: string, opts: GroupOptions = {}): Promise<GroupResult> {
+  const run = () => runGroupArticle(articleId, opts);
+  const { followUp, ...result } = opts.signalOnly ? await run() : await withEditorialSerial(run);
+  if (followUp && !opts.deferRematch) Object.assign(result, await finishRematch(followUp));
+  return result;
+}
+
+async function runGroupArticle(articleId: string, opts: GroupOptions): Promise<Decision> {
   const input = await sql.begin(async tx => {
     const [current] = await tx<{ revision: number; grouping_status: string; selection_adds_value: boolean | null }[]>`
       SELECT revision, grouping_status, selection_adds_value FROM articles WHERE id = ${articleId} FOR UPDATE`;
@@ -282,6 +313,7 @@ export async function groupArticle(articleId: string, opts: GroupOptions = {}): 
     // An article replaces its author's posts only once it is really shown, in the commit that shows it.
     await sql.begin(async (tx) => {
       const shown = await republishTx(tx, articleId);
+      if (opts.deferRematch && result.followUp) await enqueue(QUEUES.rematch, result.followUp, {}, tx);
       if (!replaces || !shown?.selected || shown.visibility !== "public") return;
       for (const id of replaces.ids) await retireCardTx(tx, id, replaces.title);
       result.retired = replaces.ids;
@@ -289,10 +321,10 @@ export async function groupArticle(articleId: string, opts: GroupOptions = {}): 
     return result;
   } catch (error) {
     // A late failed model call must not undo an editor's completed decision, or a fact already
-    // committed before an optional downstream operation failed. Shutdown, budget waits and an unbilled
-    // provider outage (every route rejected the request as retryable) leave work pending for the repair sweep.
+    // committed before an optional downstream operation failed. Shutdown, budget waits, transient
+    // receipt/embedding contention, and an unbilled provider outage leave work pending for retry/sweep.
     const kind = failureKind(error);
-    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage";
+    const waiting = shutdownSignal.signal.aborted || kind === "budget" || kind === "outage" || kind === "busy";
     await sql`UPDATE articles SET grouping_status = ${waiting ? 'pending' : 'failed'},
       grouped_at = NULL, grouping_receipt_id = ${failedReceiptId(error)}, grouping_error = ${String(error).slice(0, 2000)}
       WHERE id = ${articleId} AND revision = ${revision} AND grouping_status <> 'complete' AND ${!(error instanceof GroupingSupersededError)}`;
@@ -304,9 +336,9 @@ export async function groupArticle(articleId: string, opts: GroupOptions = {}): 
 /** An analysis that says the material cannot establish what the current news is: grouping confirms no fact for it. */
 export const unsupportedMaterial = (output: Record<string, any> | null | undefined): boolean => output?.scope === "unknown" && !output.fact;
 
-async function decide(articleId: string, opts: GroupOptions, revision: number, recheckSelection: boolean, addedValue: boolean | null): Promise<GroupResult & { replaces?: { ids: string[]; title: string } }> {
+async function decide(articleId: string, opts: GroupOptions, revision: number, recheckSelection: boolean, addedValue: boolean | null): Promise<Decision> {
   const [a] = await sql<ArticleRow[]>`
-    SELECT a.id, a.revision, a.title, a.url, a.published_at, a.publication_time, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill,
+    SELECT a.id, a.revision, a.title, a.url, a.published_at, a.publication_time, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill, a.processing_state,
            s.id AS source_id, s.name AS source_name, s.signal_group_id, (s.tier = 'T1') AS first_party, s.participation_mode
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   if (a && a.revision !== revision) throw new GroupingSupersededError("Grouping input changed before it was read");
@@ -318,6 +350,7 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
   const manual = await manualDecision(sql, articleId);
   if (manual) {
     await markGrouped(articleId, a.revision, { addsValue: true, reason: "人工确认的归属" });
+    waitingPosts.update(a.id, null);
     return { verdict: "manual", factId: manual.factId };
   }
   const [an] = await sql<{ input_revision: number; relevance: string | null; title_zh: string | null; summary_zh: string | null; output: Record<string, any> | null; composite: boolean }[]>`
@@ -483,7 +516,7 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
           factId = pick.factId;
           break;
         }
-        if (review.relation === "SAME_STORY" && pick.storyRoot) {
+        if (review.relation === "SAME_STORY" && developmentAnchor(pick)) {
           storyId = pick.storyId;
           break;
         }
@@ -546,8 +579,9 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
       const [current] = await tx`SELECT id FROM stories WHERE id = ${storyId} AND merged_into IS NULL FOR UPDATE`;
       if (!current) throw new Error("Grouping target changed; retry against the current story");
     }
-    const story = storyId ?? (await createStory(tx, newTitle, observedAt));
-    const fact = factId ?? (await createFact(tx, story, newTitle, frame, observedAt));
+    const reportContext = [a.title, an.title_zh, an.summary_zh].filter(Boolean).join("\n");
+    const story = storyId ?? (await createStory(tx, newTitle, observedAt, reportContext));
+    const fact = factId ?? (await createFact(tx, story, newTitle, frame, observedAt, reportContext));
     const [hasPrimary] = await tx<{ n: number }[]>`SELECT count(*) AS n FROM fact_articles WHERE fact_id = ${fact} AND role = 'primary'`;
     const role = a.first_party && Number(hasPrimary?.n ?? 0) === 0 ? "primary" : "report";
     const suppressEvidence = Boolean(an?.output?.suppressOriginal);
@@ -562,7 +596,7 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
     return { manual: null, factId: fact, storyId: story };
   });
   if (written.manual) return { verdict: "manual", factId: written.manual.factId };
-  const result: GroupResult & { replaces?: { ids: string[]; title: string } } = { verdict, factId: written.factId!, storyId: written.storyId!, replaces, ...(absorbed === undefined ? {} : { absorbed }) };
+  const result: Decision = { verdict, factId: written.factId!, storyId: written.storyId!, replaces, ...(absorbed === undefined ? {} : { absorbed }) };
 
   // Other stories this report is firmly tied to: one story may have grown two roots. Best effort:
   // the report's own decision is written; a failed comparison is reported in the job's result.
@@ -571,7 +605,8 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
   if (tied.size > 1) {
     try {
       result.consolidated = await consolidate([...tied]);
-      result.storyId = (await liveStory(written.storyId!)) ?? written.storyId!;
+      const [story] = await survivingStory(written.storyId!);
+      result.storyId = story?.id ?? written.storyId!;
     } catch (error) {
       result.consolidationError = String(error).slice(0, 300);
     }
@@ -580,15 +615,8 @@ async function decide(articleId: string, opts: GroupOptions, revision: number, r
   if (redirected.length) result.redirected = redirected;
   // Discussion posts that reply to or quote this post and came first now have its story, whichever
   // fact it joined (the posts waiting on an original wake when the original arrives).
-  if (a.x_post?.tweetId) {
-    try {
-      result.reclaimed = await reclaimWaiting(a.x_post.tweetId);
-    } catch (error) {
-      result.reclaimError = String(error).slice(0, 300);
-    }
-  }
-  // The fact, new or not, may now be what earlier discussion posts were about in other words.
-  await rematch(result, articleId, reportText(title, an.summary_zh), written.factId!, SIGNAL_MIN_COSINE);
+  result.followUp = { articleId, factId: written.factId!, text: reportText(title, an.summary_zh), minScore: SIGNAL_MIN_COSINE,
+    tweetId: a.x_post?.tweetId ?? undefined };
   return result;
 }
 
@@ -619,10 +647,54 @@ async function reclaimWaiting(tweetId: string): Promise<number> {
   const posts = await sql<{ id: string }[]>`
     SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
     WHERE a.discovered_at > now() - make_interval(hours => ${WAIT_HOURS}) AND ${unattachedSignal}
-      AND (a.x_post->>'replyTo' = ${tweetId} OR coalesce(a.x_post->'quoted'->>'tweetId', substring(a.x_post->'quoted'->>'url' from '/status/([0-9]+)')) = ${tweetId})`;
-  for (const p of posts) await enqueue(QUEUES.group, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
+      AND (a.x_post->>'replyTo' = ${tweetId} OR ${quotedTweetIdSql()} = ${tweetId})`;
+  for (const p of posts) await enqueue(QUEUES.groupSignal, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
   return posts.length;
 }
+
+type WaitingPost = { article_id: string; revision: number };
+
+const readWaitingPosts = () => sql<WaitingPost[]>`
+  SELECT a.id AS article_id, a.revision FROM articles a JOIN sources s ON s.id = a.source_id
+  WHERE a.discovered_at > now() - make_interval(hours => ${HEAT_WINDOW_HOURS})
+    AND coalesce(a.published_at, a.discovered_at) > now() - make_interval(hours => ${HEAT_WINDOW_HOURS}) AND ${unattachedSignal}`;
+
+/** The snapshot is shared for 20 seconds. Apply committed decisions even during a snapshot read. */
+export function createWaitingPostsCache(load: () => Promise<WaitingPost[]> = readWaitingPosts) {
+  let items: Map<string, number> | undefined;
+  let changes: Map<string, number | null> | undefined;
+  const apply = (map: Map<string, number>, id: string, revision: number | null) => {
+    if (revision === null) map.delete(id);
+    else map.set(id, revision);
+  };
+  const cache = cached(async () => {
+    const duringRead = changes = new Map<string, number | null>();
+    try {
+      const next = new Map((await load()).map(p => [p.article_id, p.revision]));
+      for (const [id, revision] of duringRead) apply(next, id, revision);
+      if (changes === duringRead) items = next;
+      return next;
+    } finally {
+      if (changes === duringRead) changes = undefined;
+    }
+  }, { freshMs: 20_000, maxStaleMs: 20_000 });
+
+  return {
+    get: cache.get,
+    update(id: string, revision: number | null) {
+      if (items) apply(items, id, revision);
+      changes?.set(id, revision);
+    },
+    clear() {
+      items = undefined;
+      changes = undefined;
+      cache.clear();
+    },
+  };
+}
+
+const waitingPosts = createWaitingPostsCache();
+export const invalidateWaitingPostsCache = waitingPosts.clear;
 
 /**
  * Discussion posts often come before what ties them to a fact: the first report (Techmeme, reactions),
@@ -633,32 +705,40 @@ async function reclaimWaiting(tweetId: string): Promise<number> {
  */
 async function rematchSignals(articleId: string, queryText: string, factId: number, minScore: number): Promise<number> {
   if (!embeddingsAvailable()) return 0;
-  const mine = (await vectorsFor([{ id: articleId, text: queryText }])).get(articleId);
-  if (!mine) return 0;
-  const posts = await sql<{ id: string; title: string; body_text: string | null }[]>`
-    SELECT a.id, a.title, left(a.body_text, 300) AS body_text FROM articles a JOIN sources s ON s.id = a.source_id
-    WHERE a.discovered_at > now() - make_interval(hours => ${HEAT_WINDOW_HOURS})
-      AND coalesce(a.published_at, a.discovered_at) > now() - make_interval(hours => ${HEAT_WINDOW_HOURS}) AND ${unattachedSignal}
+  const candidates: WaitingPost[] = [];
+  for (const [id, revision] of await waitingPosts.get()) {
+    if (id !== articleId) candidates.push({ article_id: id, revision });
+  }
+  const scores = await similarSignalPosts(articleId, queryText, candidates, minScore);
+  if (!scores.size) return 0;
+  const posts = await sql<{ id: string }[]>`SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
+    WHERE a.id = ANY(${[...scores.keys()]}::text[]) AND a.id <> ${articleId}
+      AND a.discovered_at > now() - make_interval(hours => ${HEAT_WINDOW_HOURS})
+      AND coalesce(a.published_at, a.discovered_at) > now() - make_interval(hours => ${HEAT_WINDOW_HOURS})
+      AND ${unattachedSignal}
       AND NOT ${factId}::bigint = ANY(${answeredFacts(sql`a.id`)})`;
-  const vectors = await vectorsFor(posts.map((p) => ({ id: p.id, text: signalText(p) })));
   let close = 0;
   for (const p of posts) {
-    const v = vectors.get(p.id);
-    if (!v || cosine32(mine, v) < minScore) continue;
     // A post still waiting in the queue keeps that job (same key): it will meet the new evidence anyway.
-    await enqueue(QUEUES.group, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
+    await enqueue(QUEUES.groupSignal, { articleId: p.id, signalOnly: true }, { singletonKey: p.id, priority: articlePriority({ signal: true, historical: false }) });
     close += 1;
   }
   return close;
 }
 
 /** Best effort: the decision that brought the evidence is written; a failed look is reported in the job's result. */
-async function rematch(result: GroupResult, articleId: string, text: string, factId: number, minScore: number): Promise<void> {
+export async function finishRematch({articleId, text, factId, minScore, tweetId}: RematchTask) {
+  const result: Pick<GroupResult, "reclaimed" | "reclaimError" | "rematched" | "rematchError"> = {};
+  if (tweetId) {
+    try { result.reclaimed = await reclaimWaiting(tweetId); }
+    catch (error) { result.reclaimError = String(error).slice(0, 300); }
+  }
   try {
     result.rematched = await rematchSignals(articleId, text, factId, minScore);
   } catch (error) {
     result.rematchError = String(error).slice(0, 300);
   }
+  return result;
 }
 
 /**
@@ -666,14 +746,14 @@ async function rematch(result: GroupResult, articleId: string, text: string, fac
  * otherwise clear candidates, recalled by reports and by the posts already attached, are judged, and a
  * nearly identical report attaches without a call.
  */
-async function groupSignal(a: ArticleRow, source: { id: string; signal_group_id: string | null }, observedAt: Date, regroup: boolean): Promise<GroupResult> {
+async function groupSignal(a: ArticleRow, source: { id: string; signal_group_id: string | null }, observedAt: Date, regroup: boolean): Promise<Decision> {
   const text = signalText(a);
   // Discussion evidence obeys the same article lock and last-minute manual check as reports. The
   // evidence and decision commit together, and the decision replaces the post's earlier evidence.
   // Finding nothing only withdraws evidence from a story recall can still reach: once a story's
   // reports have left the recall window, a late re-evaluation cannot meet it again.
-  const write = async (target: { factId: number; storyId: number } | null, verdict: "signal" | "signal-native" | "signal-unmatched", candidates: DecisionCandidate[], receiptId: number | null = null): Promise<GroupResult> => {
-    const result: GroupResult = await sql.begin(async (tx) => {
+  const write = async (target: { factId: number; storyId: number } | null, verdict: "signal" | "signal-native" | "signal-unmatched", candidates: DecisionCandidate[], receiptId: number | null = null): Promise<Decision> => {
+    const result: Decision = await sql.begin(async (tx) => {
       await lockCurrentRevision(tx, a.id, a.revision);
       const manual = await manualDecision(tx, a.id);
       if (!manual) {
@@ -687,8 +767,12 @@ async function groupSignal(a: ArticleRow, source: { id: string; signal_group_id:
       if (receiptId !== null) await completeReceipt(tx, receiptId);
       return manual ? { verdict: "manual", factId: manual.factId } : { verdict, ...(target ? { storyId: target.storyId } : {}) };
     });
+    const cutoff = Date.now() - HEAT_WINDOW_HOURS * 3_600_000;
+    const waiting = result.verdict === "signal-unmatched" && a.participation_mode === "hot_signal" && a.processing_state === "skipped"
+      && a.discovered_at.getTime() > cutoff && observedAt.getTime() > cutoff;
+    waitingPosts.update(a.id, waiting ? a.revision : null);
     // The posts that came first and say what this one says may now be about its fact too.
-    if (target && result.verdict !== "manual") await rematch(result, a.id, text, target.factId, SIGNAL_PEER_MIN_COSINE);
+    if (target && result.verdict !== "manual") result.followUp = { articleId: a.id, text, factId: target.factId, minScore: SIGNAL_PEER_MIN_COSINE };
     return result;
   };
   const { referenced } = await relatedPosts(a);

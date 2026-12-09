@@ -1,21 +1,24 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
+import { forEachConcurrent, HttpStatusError } from "../lib/http-fetch.ts";
 import { sql, type Db } from "../db.ts";
 import { fillScheduledPublications, FUTURE_TOLERANCE_MS, resolveMaterialIdentity, reuseExternalMaterialIdentities, STALE_ON_DISCOVERY_MS, upsertMaterial } from "../content/materials.ts";
 import { PresentationMismatch } from "../content/presentation.ts";
-import { HttpStatusError } from "../lib/http-fetch.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
 import { sha256 } from "../lib/ids.ts";
-import { enqueue, QUEUES, shutdownSignal } from "../jobs/queue.ts";
+import { enqueue, QUEUES } from "../jobs/queue.ts";
+import { shutdownSignal } from "../lib/shutdown.ts";
 import { runOwner } from "../jobs/runs.ts";
 import { queueProcessing } from "../jobs/content.ts";
+import { JINA_URL_PATTERN } from "../providers/jina.ts";
 import { BudgetExceededError, completeReceipt } from "../providers/receipts.ts";
+import { socialdataServerError } from "../providers/socialdata.ts";
 import { fetchRss } from "./rss.ts";
-import { fetchDetail, fetchWebList, isCallToActionTitle, needsTitle, type DetailNeed } from "./web-list.ts";
+import { fetchDetail, isCallToActionTitle, jinaDetailFields, needsTitle, readWebList, type DetailNeed } from "./web-list.ts";
 import { unsupportedConfig } from "./config-keys.ts";
 import { admitListing, filterPublicationWindow } from "./filters.ts";
-import { fetchJsonList } from "./json-list.ts";
-import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, selfThreadHandle, SHARDABLE_SQL, tweetToCandidate, type XBacklog } from "./x.ts";
+import { readJsonList } from "./json-list.ts";
+import { fetchXSearch, HOT_SIGNAL_DELAY_MS, HOT_SIGNAL_MIN_FAVES, planXShards, readXSearch, receiptWindowStart, shardHandle, shardQuery, selfThreadHandle, SHARDABLE_SQL, signalFilteredX, tweetToCandidate, xIdAt, type XBacklog } from "./x.ts";
 import { xHandle } from "./account.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { readsWhole, usePace } from "./uses.ts";
@@ -203,13 +206,15 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
   let providerBudgetSpent = false;
   const start = candidates.findIndex(c => c.identityKey === opts.after) + 1;
   const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
-  for (const c of ordered) {
+  // The first refusal exhausts this run's paid detail budget before another attempt starts.
+  const jina = jinaDetailFields(source);
+  await forEachConcurrent(ordered, jina.date || jina.title ? 1 : 4, async c => {
     const stored = known.get(c.identityKey!);
-    if (stored && stored.source_id !== source.id) continue;
+    if (stored && stored.source_id !== source.id) return;
     const listingTitle = c.title;
-    if (stored && fromStored(c, stored, source, rules)) continue;
+    if (stored && fromStored(c, stored, source, rules)) return;
     const need = rules === null ? null : detailNeed(c, stored, source, listingTitle);
-    if (!need) continue;
+    if (!need) return;
     const listed = c.publishedAt?.toISOString() ?? null;
     const seen = opts.datedOut[c.identityKey!];
     const remembered = seen?.[1] ? new Date(seen[1]) : null;
@@ -217,7 +222,7 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
     if (seen && seen[0] === listed && !opts.admits({ ...c, publishedAt: remembered })) {
       c.publishedAt = remembered;
       reads.listed.set(c.identityKey!, seen);
-      if (currentDateRead(seen)) continue;
+      if (currentDateRead(seen)) return;
     }
     if (providerBudgetSpent || reads.attempts >= opts.budget || retry && Date.now() < Date.parse(retry[1]) + retryWait(retry[0])) {
       reads.pending += 1;
@@ -250,7 +255,7 @@ export async function enrichDetails(candidates: CollectionCandidate[], source: S
         }
       }
     }
-  }
+  });
   return reads;
 }
 
@@ -288,17 +293,31 @@ async function store(sourceId: string, kind: string, candidates: CollectionCandi
     if (res.created) created += 1;
     if (res.revised) revised += 1;
     // Extraction first when the source wants full text and none came with the listing, else analysis.
-    if (res.created || res.revised || res.processingNeeded) await queueProcessing(res.articleId);
+    if (res.processingNeeded) await queueProcessing(res.articleId);
   }
   return { created, revised };
 }
 
 /**
- * The end of a fetch run, on the run and on its source. Success marks the source healthy and due again
- * one interval later. A failure counts toward "failing" (5 in a row) and waits longer after each one,
- * up to six hours; a full budget is not the source's failure: it waits 15 minutes and counts nothing.
+ * Why a run failed. "budget": a full budget, not the source's failure. "provider": SocialData could not
+ * get the data from X (socialdataServerError); it counts, but the account is read again at its usual pace,
+ * because waiting longer bought nothing: 2026-11-21..26, in 455 of the 456 waits over 90 minutes after such a
+ * failure, other searches already worked meanwhile, and one shard went 21 hours unread. "source": anything else.
  */
-async function recordFetch(db: Db, sourceId: string, runId: number, run: { found: number; created: number; detail: object | null } & ({ cursor: Record<string, unknown> } | { error: string; budget: boolean })): Promise<void> {
+type FailureCause = "budget" | "provider" | "source";
+
+function failureCause(error: unknown): FailureCause {
+  if (error instanceof BudgetExceededError) return "budget";
+  return socialdataServerError(error) ? "provider" : "source";
+}
+
+/**
+ * The end of a fetch run, on the run and on its source. Success marks the source healthy and due again
+ * one interval later. A failure counts toward "failing" (5 in a row); the source's own failure waits longer
+ * after each one, up to six hours, the provider's waits one interval; a full budget waits 15 minutes and
+ * counts nothing.
+ */
+async function recordFetch(db: Db, sourceId: string, runId: number, run: { found: number; created: number; detail: object | null } & ({ cursor: Record<string, unknown> } | { error: string; cause: FailureCause })): Promise<void> {
   const detail = run.detail ? db.json(run.detail as never) : null;
   if ("cursor" in run) {
     const changed = await db`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${run.found}, new_count = ${run.created},
@@ -314,12 +333,14 @@ async function recordFetch(db: Db, sourceId: string, runId: number, run: { found
   const changed = await db`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${run.found}, new_count = ${run.created},
     error = ${run.error}, detail = nullif(coalesce(detail,'{}'::jsonb) || coalesce(${detail}::jsonb,'{}'::jsonb),'{}'::jsonb) WHERE id = ${runId} AND status = 'running'`;
   if (!changed.count) return;
+  const budget = run.cause === "budget";
   await db`
     UPDATE sources SET last_fetch_at = now(),
-      fail_count = CASE WHEN ${run.budget} THEN fail_count ELSE fail_count + 1 END,
+      fail_count = CASE WHEN ${budget} THEN fail_count ELSE fail_count + 1 END,
       last_error = ${run.error},
-      health = CASE WHEN NOT enabled THEN 'paused' WHEN ${run.budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
-      next_fetch_at = now() + make_interval(mins => CASE WHEN ${run.budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
+      health = CASE WHEN NOT enabled THEN 'paused' WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
+      next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 WHEN ${run.cause === "provider"} THEN interval_minutes
+        ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
       updated_at = now()
     WHERE id = ${sourceId}`;
 }
@@ -350,19 +371,21 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     let detail: Record<string, unknown> | null = null;
     const d = source.config.detail;
     const rules = detailRulesOf(source);
-    if (source.kind === "rss") {
+    const vKey = source.kind === "rss" ? "rss" : "listing";
+    if (source.kind === "rss" || source.kind === "web_list" || source.kind === "json_list") {
       // Changed detail rules require the listing again even when its bytes did not change.
       const expiredDates = Object.values(source.cursor?.detailDatedOut ?? {}).some(read => !currentDateRead(read as DatedOut[string]));
-      const rss = await fetchRss(source, { force: opts.force || expiredDates || !!rules && source.cursor?.detailRules !== rules });
-      candidates = rss.candidates;
+      const force = Boolean(opts.force || expiredDates || !!rules && source.cursor?.detailRules !== rules);
+      const read = source.kind === "rss" ? await fetchRss(source, { force })
+        : source.kind === "web_list" ? await readWebList(source, { force })
+        : await readJsonList(source, { force });
+      candidates = read.candidates;
       // The first import keeps only part of the listing: the next run reads all of it once before
       // accepting 304s, for the recent entries the import left out. Persist validators only after store succeeds.
-      if (!firstImport) nextCursor.rss = rss.validator;
-      else delete nextCursor.rss;
-      if (rss.notModified) detail = { notModified: true, httpStatus: 304 };
+      if (!firstImport && read.validator) nextCursor[vKey] = read.validator;
+      else delete nextCursor[vKey];
+      if (read.notModified) detail = { notModified: true, httpStatus: 304 };
     }
-    else if (source.kind === "web_list") candidates = await fetchWebList(source);
-    else if (source.kind === "json_list") candidates = await fetchJsonList(source);
     else {
       const x = await fetchXSearch(source, opts.xSince);
       candidates = x.candidates;
@@ -400,7 +423,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
       nextCursor.detailRules = rules;
       if (reads.after) nextCursor.detailAfter = reads.after;
       // A validator covers the whole listing: accept 304 only after its detail work is complete.
-      if (source.kind === "rss" && reads.pending > 0) delete nextCursor.rss;
+      if (source.kind !== "x_search" && reads.pending > 0) delete nextCursor[vKey];
     } else { delete nextCursor.detailRules; delete nextCursor.detailAfter; }
 
     // Detail pages can establish a date the listing did not have, including an old archive date: such an
@@ -409,7 +432,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
     candidates = candidates.filter((c) => {
       if (admits(c)) return true;
       // A future entry can become admissible without changing the feed's bytes or validator.
-      if (source.kind === "rss" && c.publishedAt && c.publishedAt.getTime() > Date.now() + FUTURE_TOLERANCE_MS) delete nextCursor.rss;
+      if (source.kind !== "x_search" && c.publishedAt && c.publishedAt.getTime() > Date.now() + FUTURE_TOLERANCE_MS) delete nextCursor[vKey];
       const listed = reads.listed.get(c.identityKey!);
       if (listed !== undefined) datedOut[c.identityKey!] = listed;
       return false;
@@ -424,6 +447,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
     nextCursor.lastOkAt = new Date().toISOString();
+    delete nextCursor.lastOkMature;
     await sql.begin(async (tx) => {
       await recordFetch(tx, sourceId, run!.id, { found, created, detail, cursor: nextCursor });
       if (learnedXUserId) {
@@ -439,26 +463,30 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; x
       throw error;
     }
     const message = String(error instanceof Error ? error.message : error).slice(0, 1000);
-    await sql.begin(tx => recordFetch(tx, sourceId, run!.id, { found, created, detail: null, error: message, budget: error instanceof BudgetExceededError }));
+    await sql.begin(tx => recordFetch(tx, sourceId, run!.id, { found, created, detail: null, error: message, cause: failureCause(error) }));
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }
 
-/** X ids begin with their millisecond timestamp (since 2010-11-04): the smallest id of a post made at `ms`. */
-const xIdAt = (ms: number) => (BigInt(Math.max(0, ms - 1288834974657)) << 22n);
-
 /**
  * Where an account's posts are known to be read up to. A quiet account's newest post can be months
  * old, but its last successful check read everything up to then; bounding a shard's search by the
- * post alone would re-read months of the other accounts' posts. Ten minutes before the check allows
- * for posts that reach the search late.
+ * post alone would re-read months of the other accounts' posts. Real-time checks step back ten
+ * minutes for posts that reach X's search index late (production 2026-11-10..20: 17 editorial posts
+ * arrived 5–10 minutes after publish); a delayed hot-signal shard narrows to a one-second cushion
+ * only when the member's `lastOkAt` was itself produced by a delayed mature window (`lastOkMature`),
+ * so transitioning from real-time coverage still recovers posts left in the old ten-minute window.
  */
-function coveredTo(m: SourceRow): bigint {
+function coveredTo(m: SourceRow, allowNarrowLookback = false): bigint {
   const own = BigInt(m.cursor!.lastTweetId);
   const checked = Date.parse(String(m.cursor?.lastOkAt ?? ""));
   if (!Number.isFinite(checked)) return own;
-  const byTime = xIdAt(checked - 10 * 60_000);
-  return byTime > own ? byTime : own;
+  const lookbackMs = allowNarrowLookback && m.cursor?.lastOkMature === true ? 1_000 : 10 * 60_000;
+  const byTime = xIdAt(checked - lookbackMs);
+  // A post caught within the lookback window before `lastOkAt` must not push `since` past slightly
+  // older posts that reached X's search index late; only a watermark strictly newer than `lastOkAt`
+  // itself advances beyond `byTime`.
+  return own > xIdAt(checked) ? own : byTime;
 }
 
 /**
@@ -483,16 +511,28 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
   let found = 0;
   let created = 0;
   try {
-    const since = members.map(coveredTo).reduce((a, b) => (b < a ? b : a));
+    // Apply maturity delay and server-side engagement filtering only when every member is pure
+    // hot-signal (so a transition job after a member gains a module use still reads unfiltered).
+    // Align the ceiling to the half-hour receipt window so retries in the same window keep an
+    // identical max_id query and reuse the paid receipt instead of paying twice.
+    const signalFiltered = members.every(signalFilteredX);
+    const windowEnd = signalFiltered ? receiptWindowStart() - HOT_SIGNAL_DELAY_MS : null;
+    const since = members.map((m) => coveredTo(m, signalFiltered)).reduce((a, b) => (b < a ? b : a));
+    const maxId = windowEnd !== null ? String(xIdAt(windowEnd)) : null;
     // readXSearch keeps one copy per query and gives up stretches left over for days.
     const backlog: XBacklog[] = members.flatMap((m) => (Array.isArray(m.cursor?.xBacklog) ? m.cursor.xBacklog as XBacklog[] : []));
-    const read = await readXSearch(shardQuery(members.map((m) => shardHandle(m)!), members.map(selfThreadHandle).filter((h): h is string => h !== null)), { lastId: String(since), backlog, subject: `x-shard:${key}` });
+    const includeSelfThreads = members.some((m) => !!selfThreadHandle(m));
+    const minFaves = signalFiltered ? HOT_SIGNAL_MIN_FAVES : 0;
+    const read = await readXSearch(shardQuery(members.map((m) => shardHandle(m)!), includeSelfThreads, minFaves), {
+      lastId: String(since), maxId, backlog, subject: `x-shard:${key}`,
+    });
     const detail = { shard: key, accounts: members.length, pages: read.pages, truncated: read.truncated, backlog: read.backlog.length, backlogPages: read.backlogPages, dropped: read.dropped };
     const counts = new Map<string, { found: number; created: number; newest: string; learnedXUserId: string | null }>();
-    const matchesAccount = (m: SourceRow, t: { user: { id_str?: string; screen_name: string } }) =>
-      m.config.xUserId && t.user.id_str
+    const matchesAccount = (m: SourceRow, t: { in_reply_to_status_id_str?: string | null; user: { id_str?: string; screen_name: string } }) =>
+      (!!selfThreadHandle(m) || !t.in_reply_to_status_id_str)
+      && (m.config.xUserId && t.user.id_str
         ? t.user.id_str === String(m.config.xUserId)
-        : t.user.screen_name.toLowerCase() === shardHandle(m)?.toLowerCase();
+        : t.user.screen_name.toLowerCase() === shardHandle(m)?.toLowerCase());
     for (const m of members) {
       const mine = read.tweets.filter((t) => matchesAccount(m, t));
       const stored = await store(m.id, m.kind, admitListing(mine.map(tweetToCandidate), m), null);
@@ -519,10 +559,19 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
     // is written once, on the shard's first account: on every member it travelled with them when shards
     // were regrouped, and each shard then bought its own copy of the same pages.
     const keeper = members[0]!.id;
+    const finishedAt = Date.now();
     await sql.begin(async tx => {
       for (const m of members) {
         const { newest, learnedXUserId, ...count } = counts.get(m.id)!;
-        const cursor: Record<string, unknown> = { ...m.cursor, lastTweetId: newest, lastOkAt: new Date().toISOString() };
+        const prevOk = Date.parse(String(m.cursor?.lastOkAt ?? ""));
+        const keptAhead = windowEnd !== null && Number.isFinite(prevOk) && prevOk > windowEnd;
+        const coveredAt = windowEnd !== null ? (keptAhead ? prevOk : windowEnd) : finishedAt;
+        const cursor: Record<string, unknown> = { ...m.cursor, lastTweetId: newest, lastOkAt: new Date(coveredAt).toISOString() };
+        if (windowEnd !== null) {
+          if (!keptAhead) cursor.lastOkMature = true;
+        } else {
+          delete cursor.lastOkMature;
+        }
         if (read.backlog.length && m.id === keeper) cursor.xBacklog = read.backlog;
         else delete cursor.xBacklog;
         await recordFetch(tx, m.id, runs.get(m.id)!, { ...count, detail, cursor });
@@ -540,10 +589,10 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
       throw error;
     }
     const message = String(error instanceof Error ? error.message : error).slice(0, 1000);
-    const budget = error instanceof BudgetExceededError;
+    const cause = failureCause(error);
     await sql.begin(async tx => {
       for (const m of members) {
-        await recordFetch(tx, m.id, runs.get(m.id)!, { found: 0, created: 0, detail: { shard: key, accounts: members.length }, error: message, budget });
+        await recordFetch(tx, m.id, runs.get(m.id)!, { found: 0, created: 0, detail: { shard: key, accounts: members.length }, error: message, cause });
       }
     });
     return { key, status: "failed", accounts: members.length, found, created, error: message };
@@ -555,8 +604,8 @@ const sharded = () => sql`kind = 'x_search' AND config->>'query' ~* ${SHARDABLE_
 
 /** Every minute: a shard is read when any of its accounts is due, all of them at once. */
 async function scheduleXShards(): Promise<number> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { due: boolean }>>`
-    SELECT id, kind, config, cursor, participation_mode, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
+  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode" | "uses"> & { due: boolean }>>`
+    SELECT id, kind, config, cursor, participation_mode, uses, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
     FROM sources WHERE enabled AND ${sharded()}`;
   const due = new Set(rows.filter((r) => r.due).map((r) => r.id));
   let enqueued = 0;
@@ -570,49 +619,57 @@ async function scheduleXShards(): Promise<number> {
 
 /** Every minute: enqueue due sources (enabled, not WeChat/external), oldest due first; X accounts by shard. */
 export async function scheduleDueSources(): Promise<{ enqueued: number; shards: number }> {
-  const rows = await sql<{ id: string }[]>`
-    SELECT id FROM sources
-    WHERE enabled AND kind IN ('rss', 'web_list', 'json_list', 'x_search') AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
-    ORDER BY next_fetch_at NULLS FIRST LIMIT 40`;
-  let enqueued = 0;
-  for (const r of rows) {
-    if (await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id })) enqueued += 1;
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ${r.id}`;
-  }
+  const enqueued = await sql.begin(async tx => {
+    const rows = await tx<{ id: string }[]>`
+      SELECT id FROM sources
+      WHERE enabled AND kind IN ('rss', 'web_list', 'json_list', 'x_search') AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
+      ORDER BY next_fetch_at NULLS FIRST LIMIT 80 FOR UPDATE SKIP LOCKED`;
+    let enqueued = 0;
+    for (const r of rows) {
+      if (await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id }, tx)) enqueued += 1;
+    }
+    if (rows.length) await tx`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ANY(${rows.map(r => r.id)}::text[])`;
+    return enqueued;
+  });
   return { enqueued, shards: await scheduleXShards() };
 }
 
-/** Minutes between reads of a shard: editorial accounts every half hour, hot-signal accounts hourly. */
+/** Minutes between reads of a shard: editorial every half hour, module-used hot-signal hourly, pure hot-signal every two hours. */
 const X_SHARD_MINUTES: Record<string, number> = { editorial: 30, hot_signal: 60 };
+const PURE_HOT_SIGNAL_SHARD_MINUTES = 120;
 /** An account outside the news is read as often as its uses ask, hourly when none says. */
-const shardMinutes = (mode: string, uses: readonly string[]) => X_SHARD_MINUTES[mode] ?? (Number.isFinite(usePace(uses)) ? usePace(uses) : 60);
+const shardMinutes = (mode: SourceRow["participation_mode"], uses: readonly string[]) =>
+  signalFilteredX({ participation_mode: mode, uses })
+    ? PURE_HOT_SIGNAL_SHARD_MINUTES
+    : (X_SHARD_MINUTES[mode] ?? (Number.isFinite(usePace(uses)) ? usePace(uses) : 60));
 
 /** Listings read through Jina, paid per read. */
-const paidListing = sql`coalesce(config->>'url', '') LIKE 'https://r.jina.ai/%'`;
+const paidListing = sql`coalesce(config->>'url', '') LIKE ${JINA_URL_PATTERN}`;
 /** They are not looked at more than hourly: busy ones would outrun Jina's daily budget. */
-const PAID_LISTING_FLOOR = 60;
+export const PAID_LISTING_FLOOR = 60;
 
 /**
  * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min).
  * hot_signal sources are allowed to be slower; the source's other uses may ask for it sooner.
  */
 export async function adaptIntervals(): Promise<{ updated: number }> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number }>>`
-    SELECT s.id, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
+  const rows = await sql<Array<Pick<SourceRow, "id" | "tier" | "participation_mode" | "uses" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number }>>`
+    SELECT s.id, s.tier, s.participation_mode, s.uses, s.kind, s.config, s.cursor, ${paidListing} AS paid_listing,
       (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) / 7.0 AS per_day
     FROM sources s WHERE s.enabled AND s.kind IN ('rss', 'web_list', 'json_list', 'x_search')`;
   let updated = 0;
   for (const r of rows) {
     const perDay = Number(r.per_day);
-    // Editorial sites and feeds are looked at hourly at least (they cost nothing);
-    // editorial X and listings read through Jina stop at two hours (paid per call, within their budgets);
-    // hot signals may wait longer.
-    const max = r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
-    const min = r.paid_listing ? PAID_LISTING_FLOOR : 15;
+    // Free first-party (T1) editorial HTTP feeds/listings are polled every 10 minutes so official announcements
+    // surface promptly (conditional HTTP 304 keeps unchanged checks lightweight). Other free editorial sites check
+    // at least hourly; editorial X and paid Jina listings stop at two hours (hourly floor for Jina); hot signals wait up to 3h.
+    const firstPartyFast = r.tier === "T1" && r.participation_mode === "editorial" && r.kind !== "x_search" && !r.paid_listing;
+    const max = firstPartyFast ? 10 : r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
+    const min = r.paid_listing ? PAID_LISTING_FLOOR : firstPartyFast ? 10 : 15;
     // X accounts read by shard follow the shard's pace, whatever their own volume.
     const own = shardHandle(r) ? shardMinutes(r.participation_mode, r.uses) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
     // Another use may want the source sooner, never later, and a paid listing still waits its hour.
-    const target = Math.max(min, Math.min(own, usePace(r.uses)));
+    const target = Math.max(r.paid_listing ? PAID_LISTING_FLOOR : 1, Math.min(own, usePace(r.uses)));
     const res = await sql`UPDATE sources SET interval_minutes = ${target} WHERE id = ${r.id} AND interval_minutes <> ${target}`;
     updated += res.count;
   }

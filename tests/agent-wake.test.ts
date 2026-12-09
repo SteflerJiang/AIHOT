@@ -1,14 +1,14 @@
 // The hub owns event dedupe, serial execution and retry; AIHOT retries the same persisted ID until
 // acceptance, and never buys a Grok claim/retry workflow again. What the owner hears goes to the same hub's
 // /tell (the hub passes it on), apart from the events that wake the agent.
-import { tag } from "./setup.ts";
+import { gate, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 import { sql, closeDb } from "@aihot/backend/db";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { installModules, type ServerModule } from "@aihot/backend/modules";
-import type { Finding } from "@aihot/backend/notify/feishu";
+import type { Finding } from "@aihot/backend/lib/alerts";
 import { wakeAgent, wakeDigest, flushAgentEvents } from "@aihot/backend/notify/agent";
 import { checkAlerts, collectFindings, holdAlert, sendDigest } from "@aihot/backend/operations/alerts";
 import { checkWorkerHeartbeat } from "@aihot/backend/operations/watch";
@@ -116,6 +116,31 @@ test('worker death dispatches once and recovery does not dispatch again',async()
  const at=new Date(Date.now()-3600_000);await sql`INSERT INTO settings(key,value,updated_at) VALUES('heartbeat.worker','{}',${at})`;
  await checkWorkerHeartbeat();await checkWorkerHeartbeat();assert.equal(hits.length,1);assert.equal(hits[0]!.body.subject,'worker');
  await sql`UPDATE settings SET updated_at=now() WHERE key='heartbeat.worker'`;await checkWorkerHeartbeat();assert.equal(hits.length,1);
+});
+
+test('an overlapping watchdog tick never flushes a worker wake still in flight', async t => {
+  const entered = gate();
+  const release = gate();
+  const fetch = globalThis.fetch;
+  let wakes = 0;
+  t.mock.method(globalThis, "fetch", async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]) === process.env.WEBHOOK_HUB_URL && ++wakes === 1) {
+      entered.open();
+      await release.promise;
+    }
+    return fetch(...args);
+  });
+  await sql`INSERT INTO settings(key,value,updated_at) VALUES('heartbeat.worker','{}',now() - interval '1 hour')`;
+  const first = checkWorkerHeartbeat();
+  try {
+    await Promise.race([entered.promise, first.then(() => assert.fail("no wake was sent"))]);
+    await checkWorkerHeartbeat();
+    assert.equal(wakes, 1);
+  } finally {
+    release.open();
+    await first;
+  }
+  assert.equal(hits.length, 1);
 });
 
 test('sustained source transport failures are visible without recursively waking the broken channel',async()=>{

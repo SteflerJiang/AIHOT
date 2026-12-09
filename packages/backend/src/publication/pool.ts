@@ -1,15 +1,15 @@
 // Public pool (/all) with numeric pages, and search in its two orderings.
-import { ENGLISH } from "@aihot/contracts/english";
+import { isCacheNotifyConnected, matchesCacheScope, registerLocalCacheInvalidator } from "../lib/cache-notify.ts";
 import type { PoolResponse, TimelineFilters } from "@aihot/contracts/site";
 import { beijingDate, beijingMidnight } from "@aihot/contracts/time";
-import { one, sql, withCustomPlans, type Db } from "../db.ts";
+import { one, sql, type Db } from "../db.ts";
 import { cachedByKey, sharedSearch } from "../lib/cache.ts";
 import {
   categoryCondition, channelCondition, ITEM_COLUMNS, ITEM_FROM, seatHolders, tagCondition, toFeedItemSummary,
   type ItemRow,
 } from "./items.ts";
-import { usableCopy } from "./english.ts";
 import { browsedCondition, listedCondition } from "./scope.ts";
+import { searchPoolIds } from "./search-index.ts";
 import { tagTopics, TOPICS } from "./topics.ts";
 
 export const POOL_PAGE_SIZE = 40;
@@ -48,14 +48,14 @@ export async function withSearchCapacity<T>(fn: (db: Db) => Promise<T>): Promise
   }
   running += 1;
   try {
-    return await withCustomPlans(fn);
+    return await fn(sql);
   } finally {
     running -= 1;
     waiters.shift()?.();
   }
 }
 
-/** Search terms: whitespace separated, lower-cased, LIKE metacharacters escaped. */
+/** Search terms: whitespace separated, lower-cased; matched literally by the in-memory index (search-index.ts). */
 export function searchTerms(q: string): string[] {
   return q
     .toLowerCase()
@@ -66,28 +66,7 @@ export function searchTerms(q: string): string[] {
     .split(/\s+/)
     .map((t) => t.trim())
     .filter(Boolean)
-    .slice(0, 6)
-    .map((t) => t.replace(/[\\%_]/g, (m) => `\\${m}`));
-}
-
-// Join only translations of current public-facing titles and summaries. A withdrawn original
-// invalidates its translation for search on the same read as it does on the article page.
-export function translatedSearch(terms: string[]) {
-  if (!ENGLISH || !terms.length) return null;
-  return sql`matching_copy AS MATERIALIZED (
-    SELECT c.zh, lower(c.en) AS en FROM english_copy c
-    WHERE lower(c.en) LIKE ANY(${terms.map(t => "%" + t + "%")}::text[]) AND ${usableCopy}
-  ), translated AS MATERIALIZED (
-    SELECT p.article_id, c.en, true AS headline FROM matching_copy c JOIN publications p ON p.title = c.zh WHERE p.eligible OR p.selected
-    UNION ALL
-    SELECT p.article_id, c.en, false FROM matching_copy c JOIN publications p ON p.summary = c.zh WHERE p.eligible OR p.selected
-  )`;
-}
-type Copies = ReturnType<typeof translatedSearch>;
-const like = (col: ReturnType<typeof sql>, t: string) => sql`${col} LIKE ${"%" + t + "%"}`;
-function textMatch(col: ReturnType<typeof sql>, id: ReturnType<typeof sql>, t: string, copies: Copies, titleOnly = false) {
-  const direct = like(col, t);
-  return copies ? sql`(${direct} OR ${id} IN (SELECT article_id FROM translated WHERE ${like(sql`en`, t)} ${titleOnly ? sql`AND headline` : sql``}))` : direct;
+    .slice(0, 6);
 }
 
 const normalizeAlias = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase();
@@ -105,26 +84,6 @@ function queryEntityTag(q: string): string | null {
   return topic ? `entity:${topic.entityId}` : null;
 }
 
-/**
- * A plain Latin or digit term must start a word in the body: "rag" is not inside "storage".
- */
-function bodyMatch(t: string) {
-  const like = sql`ps.body LIKE ${"%" + t + "%"}`;
-  return /^[a-z0-9]+$/.test(t) ? sql`${like} AND ps.body ~ ${"(^|[^a-z0-9])" + t}` : like;
-}
-
-/** Public search also matches translated titles and summaries, and the start of a publicly readable body. */
-export function publicMatchCondition(terms: string[], copies: Copies) {
-  if (terms.length === 0) return sql``;
-  // Keep the body lookup correlated to the time-ordered candidates. Without OFFSET 0, PostgreSQL
-  // may hash every matching body in pool_search before serving even the first 40 recent items.
-  return terms.reduce(
-    (acc, t) => sql`${acc} AND (${textMatch(sql`p.search_text`, sql`p.article_id`, t, copies)} OR EXISTS (
-      SELECT 1 FROM pool_search ps WHERE ps.article_id = p.article_id AND ${bodyMatch(t)} OFFSET 0))`,
-    sql``,
-  );
-}
-
 /** The listed items under the filters, up to the pages the pool offers. */
 async function listedCount(f: TimelineFilters, now: Date): Promise<number> {
   return Number(one(await sql<{ n: number }[]>`
@@ -133,7 +92,28 @@ async function listedCount(f: TimelineFilters, now: Date): Promise<number> {
 }
 
 /** Without a search the total only sets the page count: it is reused for 30 seconds per filter. */
-const poolTotal = cachedByKey((f: TimelineFilters) => JSON.stringify([f.channel, f.category, f.tag]), (f) => listedCount(f, new Date()), { freshMs: 30_000, maxStaleMs: 30_000, maxKeys: 200 });
+const poolTotal = cachedByKey((f: TimelineFilters) => JSON.stringify([f.channel, f.category, f.tag]), (f) => listedCount(f, new Date()), { freshMs: 30_000, maxStaleMs: 60_000, maxKeys: 200, listenHealthy: isCacheNotifyConnected });
+
+type PoolMetaQuery = { filters: TimelineFilters; now: Date };
+
+async function readPoolMeta({ filters: f, now }: PoolMetaQuery) {
+  const filters = sql`${channelCondition(f.channel)} ${categoryCondition(f.category)} ${tagCondition(f.tag)}`;
+  const today = beijingDate(now);
+  return one(await sql<{ today_count: number; updated_at: Date | null }[]>`
+    SELECT (SELECT count(*) FROM publications p
+      WHERE ${browsedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${filters}) AS today_count,
+      (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at`);
+}
+
+const poolMeta = cachedByKey(({ filters: f, now }: PoolMetaQuery) => JSON.stringify([beijingDate(now), f.channel, f.category, f.tag]),
+  readPoolMeta, { freshMs: 30_000, maxStaleMs: 60_000, maxKeys: 200, listenHealthy: isCacheNotifyConnected, requireListen: true });
+
+registerLocalCacheInvalidator((scope) => {
+  if (matchesCacheScope(scope, ["lists"])) {
+    poolTotal.clear();
+    poolMeta.clear();
+  }
+});
 
 export interface PoolQuery extends TimelineFilters {
   q?: string | null;
@@ -157,104 +137,51 @@ async function queryPool(query: PoolQuery, now: Date): Promise<PoolResponse> {
   const q = query.q?.trim() || null;
   const tab = q && query.tab === "relevance" ? "relevance" : "time";
   const terms = q ? searchTerms(q) : [];
-  const copies = translatedSearch(terms);
-  const withCopies = copies ? sql`WITH ${copies},` : sql`WITH`;
   const entityTag = q ? queryEntityTag(q) : null;
   const filters = sql`${channelCondition(query.channel)} ${categoryCondition(query.category)} ${tagCondition(query.tag)}`;
   const offset = (page - 1) * POOL_PAGE_SIZE;
   const cap = POOL_MAX_PAGES * POOL_PAGE_SIZE;
 
-  // Searches go through pool_search (eligible items only): trigram indexes for longer terms, a small
-  // table to scan for one- and two-character ones.
-  const directConditions = (col: ReturnType<typeof sql>, id: ReturnType<typeof sql>) =>
-    terms.reduce((acc, t) => sql`${acc} AND ${textMatch(col, id, t, copies)}`, sql``);
-  const matchOrSubject = (text: ReturnType<typeof directConditions>) => (entityTag ? sql`AND (p.tags @> ${[entityTag]}::text[] OR (TRUE ${text}))` : text);
   const run = async (db: Db) => {
-    if (!q) {
+    if (!q || terms.length === 0) {
       // Page ids from the timeline index first, then the joins for those rows only.
-      const rows = await db<ItemRow[]>`
-        WITH page AS (
-          SELECT p.article_id FROM publications p WHERE ${browsedCondition(now)} ${filters}
-          ORDER BY p.timeline_at DESC, p.article_id DESC LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset})
-        SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN (SELECT article_id FROM page)
-        ORDER BY p.timeline_at DESC, p.article_id DESC`;
-      // A fixed clock (tests, replays) never shares cached totals.
-      return { rows, total: query.now ? await listedCount(query, now) : await poolTotal(query) };
+      const [rows, total] = await Promise.all([
+        db<ItemRow[]>`
+          WITH page AS (
+            SELECT p.article_id FROM publications p WHERE ${browsedCondition(now)} ${filters}
+            ORDER BY p.timeline_at DESC, p.article_id DESC LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset})
+          SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN (SELECT article_id FROM page)
+          ORDER BY p.timeline_at DESC, p.article_id DESC`,
+        query.now ? listedCount(query, now) : poolTotal(query),
+      ]);
+      return { rows, total };
     }
-    type CountedRow = Omit<ItemRow, "id"> & { id: string | null; total: number };
-    const pageResult = (result: CountedRow[]) => ({
-      rows: result.filter((r): r is ItemRow & { total: number } => r.id !== null),
-      total: Number(one(result).total),
+
+    const { ids, total } = await searchPoolIds(db, {
+      terms,
+      entityTag,
+      tab,
+      filters: { channel: query.channel, category: query.category, tag: query.tag },
+      now,
+      offset,
+      limit: POOL_PAGE_SIZE,
+      cap,
     });
-    if (tab === "relevance") {
-      // Rank narrow rows first: no article bodies or translations enter the sort/count. The public
-      // total stops at 2,000, even though ranking must consider every matching item.
-      // For an unfiltered trigram search, match each indexed field separately. OR across fields
-      // can make PostgreSQL scan every toasted body instead. Keep other searches inline so short
-      // terms, additional terms and selective publication filters retain their existing plans.
-      const splitFields = terms.length === 1 && /[\p{L}\p{N}]{3}/u.test(terms[0]!)
-        && (!query.channel || query.channel === "all") && !query.category && !query.tag;
-      const directMatch = (t: string) => textMatch(sql`ps.direct`, sql`ps.article_id`, t, copies);
-      const partScore = terms.reduce(
-        (acc, t) => sql`${acc} + (CASE WHEN ${directMatch(t)} THEN 3 ELSE 0 END) + (CASE WHEN ${like(sql`ps.body`, t)} THEN 1 ELSE 0 END)`,
-        sql`0`,
-      );
-      const titleScore = terms.reduce((acc, t) => sql`${acc} + (CASE WHEN ${textMatch(sql`lower(p.title)`, sql`p.article_id`, t, copies, true)} THEN 6 ELSE 0 END)`, sql`0`);
-      const anyMatch = terms.reduce((acc, t) => sql`${acc} AND (${directMatch(t)} OR ${like(sql`ps.body`, t)})`, sql`TRUE`);
-      const matches = splitFields ? sql`
-        SELECT coalesce(d.article_id, b.article_id) AS article_id,
-          (CASE WHEN d.article_id IS NOT NULL THEN 3 ELSE 0 END) + (CASE WHEN b.article_id IS NOT NULL THEN 1 ELSE 0 END) AS part
-        FROM (SELECT article_id FROM pool_search WHERE direct LIKE ${"%" + terms[0]! + "%"}
-          ${copies ? sql`UNION SELECT article_id FROM translated` : sql``}) d
-        FULL JOIN (SELECT article_id FROM pool_search WHERE body LIKE ${"%" + terms[0]! + "%"}) b ON b.article_id = d.article_id`
-        : sql`SELECT ps.article_id, (${partScore}) AS part FROM pool_search ps WHERE ${anyMatch}`;
-      // Equal relevance: a seated selected item first, then the higher quality score, then the newest.
-      const tie = sql`(CASE WHEN p.selected AND p.seat THEN 1000 ELSE 0 END) + coalesce(p.score, 0)`;
-      // A query naming a company also takes the articles about it, ranked first.
-      const scored = entityTag ? sql`
-          SELECT p.article_id, p.timeline_at, max(matches.part) + (${titleScore}) + (CASE WHEN p.tags @> ${[entityTag]}::text[] THEN 10 ELSE 0 END) AS rel, ${tie} AS tie
-          FROM (SELECT article_id, part FROM matches UNION ALL SELECT article_id, 0 FROM publications WHERE tags @> ${[entityTag]}::text[]) matches
-          JOIN publications p ON p.article_id = matches.article_id
-          WHERE ${listedCondition(now)} ${filters}
-          GROUP BY p.article_id, p.timeline_at, p.title, p.tags, p.selected, p.seat, p.score` : sql`
-          SELECT p.article_id, p.timeline_at, matches.part + (${titleScore}) AS rel, ${tie} AS tie
-          FROM matches JOIN publications p ON p.article_id = matches.article_id JOIN sources s ON s.id = p.source_id
-          WHERE ${listedCondition(now)} ${filters}`;
-      const result = await db<CountedRow[]>`
-        ${withCopies} matches AS ${splitFields ? sql`MATERIALIZED` : sql`NOT MATERIALIZED`} (${matches}), scored AS MATERIALIZED (${scored}
-        ), page AS MATERIALIZED (
-          SELECT article_id, rel, tie FROM scored ORDER BY rel DESC, tie DESC, timeline_at DESC, article_id DESC
-          LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset}
-        ), total AS (SELECT count(*) AS n FROM (SELECT 1 FROM scored LIMIT ${cap}) capped)
-        SELECT hydrated.*, total.n AS total FROM total LEFT JOIN LATERAL (
-          SELECT ${ITEM_COLUMNS}, page.rel, page.tie ${ITEM_FROM} JOIN page ON page.article_id = p.article_id
-        ) hydrated ON true ORDER BY hydrated.rel DESC, hydrated.tie DESC, hydrated.timeline_at DESC, hydrated.id DESC`;
-      return pageResult(result);
-    }
-    // Default search: newest first straight from the timeline index; the total from the pool's
-    // search rows, where one- and two-character terms scan a small table instead of every item.
-    const direct = directConditions(sql`ps.direct`, sql`ps.article_id`);
-    const result = await db<CountedRow[]>`
-      ${withCopies} page AS (
-        SELECT p.article_id FROM publications p WHERE ${listedCondition(now)} ${filters} ${matchOrSubject(directConditions(sql`p.search_text`, sql`p.article_id`))}
-        ORDER BY p.timeline_at DESC, p.article_id DESC LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset}
-      ), total AS (
-        SELECT count(*) AS n FROM (SELECT 1 FROM pool_search ps JOIN publications p ON p.article_id = ps.article_id
-          WHERE ${listedCondition(now)} ${filters} ${matchOrSubject(direct)} LIMIT ${cap}) t
-      )
-      SELECT hydrated.*, total.n AS total FROM total LEFT JOIN LATERAL (
-        SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id IN (SELECT article_id FROM page)
-      ) hydrated ON true ORDER BY hydrated.timeline_at DESC, hydrated.id DESC`;
-    return pageResult(result);
+    if (ids.length === 0) return { rows: [] as ItemRow[], total };
+    const hydrated = await db<ItemRow[]>`
+      SELECT ${ITEM_COLUMNS} ${ITEM_FROM} WHERE p.article_id = ANY(${ids}::text[]) AND ${listedCondition(now)} ${filters}`;
+    const byId = new Map(hydrated.map((r) => [r.id, r]));
+    const rows = ids.flatMap((id) => {
+      const row = byId.get(id);
+      return row ? [row] : [];
+    });
+    return { rows, total };
   };
 
-  const { rows, total } = q ? await withSearchCapacity(run) : await run(sql);
-  const today = beijingDate(now);
-  const meta = one(await sql<{ today_count: number; updated_at: Date | null }[]>`
-    SELECT (SELECT count(*) FROM publications p
-      WHERE ${browsedCondition(now)} AND p.timeline_at >= ${beijingMidnight(today)} ${filters}) AS today_count,
-      (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at`);
-
+  const args = { filters: query, now };
+  const metadata = () => query.now ? readPoolMeta(args) : poolMeta(args);
+  const pageAndMeta = (db: Db) => Promise.all([run(db), metadata()] as const);
+  const [{ rows, total }, meta] = q ? await withSearchCapacity(pageAndMeta) : await pageAndMeta(sql);
   const holders = await seatHolders(rows, now);
   const items = rows.map((r) => (holders.has(r.id) ? { ...toFeedItemSummary(r), reason: null, sameEvent: holders.get(r.id)! } : toFeedItemSummary(r)));
   return {
